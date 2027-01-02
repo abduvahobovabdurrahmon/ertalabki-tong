@@ -1,228 +1,347 @@
-"""Ertalabki Tong: gazeta sahifasini tuzadi va Telegramga yuboradi. Faqat Python standart kutubxonasi."""
-import os, sys, json, html, re, datetime as dt, urllib.request, urllib.parse
+#!/usr/bin/env python3
+"""Ertalabki Tong: a morning newspaper (static page + Telegram mini app).
+
+python3 bot.py sayt    build site/ with fresh news in Uzbek, Russian and English
+python3 bot.py yubor   set the bot menu button and send the morning message
+python3 bot.py id      tell everyone who pressed /start their chat ID
+Standard library only.
+"""
+import html, json, os, re, shutil, sys, urllib.parse, urllib.request
 import xml.etree.ElementTree as ET
+from datetime import datetime, timedelta, timezone
 from email.utils import parsedate_to_datetime
-from kontent import DUOLAR, OYATLAR, FAKTLAR
 
-TZ = dt.timezone(dt.timedelta(hours=5))
-NOW = dt.datetime.now(TZ)
-LAT, LON = 41.2995, 69.2401
+NOW = datetime.now(timezone(timedelta(hours=5)))
+LANGS = ("uz", "ru", "en")
+UA = "Mozilla/5.0 (compatible; ErtalabkiTong/2.0; +https://github.com/abduvahobovabdurrahmon/ertalabki-tong)"
+
+# (source name, RSS address, default section). Add or remove lines freely.
 FEEDS = {
-    "🇺🇿 O'zbekiston": ["https://www.gazeta.uz/oz/rss/", "https://kun.uz/news/rss"],
-    "🌍 Dunyo": ["https://feeds.bbci.co.uk/uzbek/rss.xml"],
+    "uz": [
+        ("Gazeta.uz", "https://www.gazeta.uz/oz/rss/", "uz"),
+        ("Kun.uz", "https://kun.uz/news/rss", "uz"),
+        ("Daryo", "https://daryo.uz/feed/", "uz"),
+        ("BBC O'zbek", "https://feeds.bbci.co.uk/uzbek/rss.xml", "world"),
+    ],
+    "ru": [
+        ("Газета.uz", "https://www.gazeta.uz/ru/rss/", "uz"),
+        ("Kun.uz", "https://kun.uz/news/rss?lang=ru", "uz"),
+        ("Spot", "https://www.spot.uz/ru/rss/", "uz"),
+        ("UPL", "https://upl.uz/rss.xml", "uz"),
+        ("BBC", "https://feeds.bbci.co.uk/russian/rss.xml", "world"),
+        ("DW", "https://rss.dw.com/rdf/rss-ru-all", "world"),
+    ],
+    "en": [
+        ("Gazeta.uz", "https://www.gazeta.uz/en/rss/", "uz"),
+        ("Kun.uz", "https://kun.uz/en/news/rss", "uz"),
+        ("BBC", "https://feeds.bbci.co.uk/news/world/rss.xml", "world"),
+        ("Al Jazeera", "https://www.aljazeera.com/xml/rss/all.xml", "world"),
+        ("DW", "https://rss.dw.com/rdf/rss-en-all", "world"),
+        ("BBC Education", "https://feeds.bbci.co.uk/news/education/rss.xml", "edu"),
+        ("The PIE News", "https://thepienews.com/feed/", "edu"),
+    ],
 }
-# Uyatsiz yoki og'ir mavzular: shu so'zlar bor xabar yuborilmaydi
-TAQIQ = re.compile(r"porn|seks|sex|erotik|fohisha|zo'rlash|zo‘rlash|behayo|yalang'och|yalang‘och|"
-                   r"intim|порно|секс|эрот|изнасил|проститу|nude|naked|rape|escort|жинсий|фоҳиша", re.I)
 
-def get(url, headers=None):
-    req = urllib.request.Request(url, headers={"User-Agent": "ErtalabkiTong/1.0", **(headers or {})})
-    with urllib.request.urlopen(req, timeout=30) as r:
-        return r.read()
+AP = "[ʻ'‘’`ʼ]?"
+UZB = re.compile(rf"(?i)\b(o{AP}zbek|uzbek|toshkent|tashkent|samar[qk]and|buxoro|bukhara|andij[ao]n|farg{AP}ona|fergana|"
+                 r"namangan|xorazm|khorezm|qashqadaryo|surxondaryo|jizzax|sirdaryo|navoiy|qoraqalpog|karakalpak|nukus|"
+                 r"mirziyo|mirziya|узбек|ташкент|самарканд|бухар|андижан|ферган|наманган|хорезм|кашкадар|сурхандар|"
+                 r"джизак|сырдар|каракалпак|нукус|мирзиё)")
+FOREIGN = re.compile(r"(?i)\b(aqsh|rossiya|xitoy|ukraina|isroil|eron|turkiya|yevropa|g.azo\b|jahon|dunyo|сша|росси|"
+                     r"кита[йе]|украин|израил|газ[аеу]\b|иран|турци|европ|мир[еа]?\b|world\b)")
+TAGS = {k: re.compile("(?i)" + v) for k, v in {
+    "politics": r"siyos|prezident|hukumat|parlament|senat\b|saylov|vazir|politic|president|government|election|"
+                r"parliament|minister|полит|президент|правительств|парламент|выбор|министр|сенат",
+    "islam": r"islom|musulmon|masjid|\bhaj(?!m)|\bumra\b|ramazon|qur.on|\bislam|muslim|mosque|ramadan|quran|\beid\b|"
+             r"ислам|мусульман|мечет|хадж|рамадан|коран",
+    "edu": r"universitet|talaba|ta.lim|maktab|\bgrant|stipendiya|ielts|abituriyent|universit|student|scholarship|"
+           r"school|education|admission|университет|студент|образован|школ|\bгрант|стипенди|абитуриент",
+    "sport": r"futbol|\bsport|chempionat|olimpiad|football|soccer|championship|olympic|футбол|\bспорт|чемпионат|олимпи",
+}.items()}
+# Family newspaper: anything matching this is dropped.
+BAD = re.compile(r"(?i)\b(porn|erotic|erotik|sex|seks(?!iya|tet|tant)|nude|nudity|naked|prostitu|onlyfans|rape[sd]?\b|"
+                 r"raping|rapist|intim(?!id)|fahsh|behayo|yalang.och|zo.rla[sn]|порн|эрот|секс(?!тет|тант)|обнаж|"
+                 r"голы[хмй]\b|проститу|изнасил|насилова|интим(?!ид)|фахш|бесстыд)")
+REPORT = re.compile(r"(?i)reportaj|репортаж|tahlil|анализ|analysis|explain|feature|intervyu|интервью|interview")
 
-def obhavo():
-    d = json.loads(get(f"https://api.open-meteo.com/v1/forecast?latitude={LAT}&longitude={LON}"
-        "&daily=temperature_2m_max,temperature_2m_min,precipitation_probability_max"
-        "&timezone=Asia%2FTashkent&forecast_days=1"))["daily"]
-    return (f"Kunduzi {round(d['temperature_2m_max'][0])}°, kechasi {round(d['temperature_2m_min'][0])}°, "
-            f"yog'in ehtimoli {d['precipitation_probability_max'][0]}%")
 
-def namoz():
-    q = urllib.parse.urlencode({"latitude": LAT, "longitude": LON, "method": 99,
-        "methodSettings": "15,null,15", "school": 1, "tune": "0,-3,0,0,0,3,0,0,0",
-        "timezonestring": "Asia/Tashkent"})
-    t = json.loads(get(f"https://api.aladhan.com/v1/timings/{NOW:%d-%m-%Y}?{q}"))["data"]["timings"]
-    nomlar = [("Bomdod","Fajr"),("Quyosh","Sunrise"),("Peshin","Dhuhr"),("Asr","Asr"),("Shom","Maghrib"),("Xufton","Isha")]
-    return "\n".join(f"{u}: {t[k][:5]}" for u, k in nomlar)
+def get(url, timeout=25):
+    req = urllib.request.Request(url, headers={"User-Agent": UA, "Accept": "*/*"})
+    with urllib.request.urlopen(req, timeout=timeout) as r:
+        return r.read(6_000_000)
 
-def tozala(s, n=900):
-    """RSS matnidan HTML teglarni olib tashlaydi va gap oxirida qisqartiradi."""
-    s = " ".join(html.unescape(re.sub(r"<[^>]+>", " ", s or "")).split())
-    if len(s) > n:
-        s = s[:n]; s = s[:s.rfind(".") + 1] or s + "…"
+
+def clean(s, n=0):
+    s = re.sub(r"(?s)<(script|style).*?</\1>|<[^>]+>", " ", html.unescape(s or ""))
+    s = " ".join(html.unescape(s).split())
+    if n and len(s) > n:
+        s = s[:n].rsplit(" ", 1)[0].rstrip(",.;:–- ") + "…"
     return s
 
-def yangiliklar(urls, soni=10):
-    out, seen = [], set()
-    for url in urls:
+
+def https(u):
+    u = (u or "").strip()
+    if u.startswith("//"):
+        u = "https:" + u
+    if u.startswith("http://"):
+        u = "https://" + u[7:]
+    return u if u.startswith("https://") and not any(c in u for c in " \"'<>") else ""
+
+
+def when(s):
+    s = (s or "").strip()
+    for f in (parsedate_to_datetime, lambda x: datetime.fromisoformat(x.replace("Z", "+00:00"))):
         try:
-            items = ET.fromstring(get(url)).iter("item")
-        except Exception as e:
-            print("Manba ishlamadi:", url, e); continue
-        k = 0
-        for it in items:
-            title = tozala(it.findtext("title"), 300)
-            link = (it.findtext("link") or "").strip()
-            matn = tozala(it.findtext("description"))
-            try:
-                sana = parsedate_to_datetime(it.findtext("pubDate"))
-                eski = NOW - sana > dt.timedelta(hours=24)
-            except Exception:
-                sana, eski = None, True
-            if (not title or eski or title in seen or not link.startswith("https://")
-                    or TAQIQ.search(f"{title} {matn} {link}")):
+            d = f(s)
+            return d if d.tzinfo else d.replace(tzinfo=NOW.tzinfo)
+        except Exception:
+            pass
+    return None
+
+
+def parse(data):
+    """Yields items from RSS 2.0, RDF or Atom."""
+    local = lambda tag: tag.rsplit("}", 1)[-1].lower()
+    for el in ET.fromstring(data).iter():
+        if local(el.tag) not in ("item", "entry"):
+            continue
+        it = {"title": "", "link": "", "desc": "", "full": "", "date": "", "img": "", "cats": []}
+        for c in el.iter():
+            if c is el:
                 continue
-            seen.add(title); k += 1
-            rasm = ""
-            for el in it:
-                if el.tag == "enclosure" and el.get("type", "").startswith("image"):
-                    rasm = el.get("url", "")
-                elif el.tag.endswith(("}thumbnail", "}content")) and el.get("url"):
-                    rasm = rasm or el.get("url")
-            out.append({"t": title, "m": matn, "l": link, "r": rasm if rasm.startswith("https://") else "",
-                        "v": sana, "s": urllib.parse.urlparse(url).netloc.replace("www.", "").replace("feeds.", "")})
-            if k >= soni // len(urls): break
-    return out
+            k, text, u = local(c.tag), (c.text or "").strip(), c.get("url", "")
+            if k == "title" and not it["title"]:
+                it["title"] = text
+            elif k == "link" and not it["link"]:
+                it["link"] = text or (c.get("href", "") if c.get("rel", "alternate") == "alternate" else "")
+            elif k in ("description", "summary") and not it["desc"]:
+                it["desc"] = text
+            elif k in ("encoded", "content", "full-text") and text:
+                it["full"] = it["full"] or text
+            elif k in ("pubdate", "date", "published", "updated") and not it["date"]:
+                it["date"] = text
+            elif k == "category":
+                it["cats"].append(text or c.get("term", ""))
+            if u and not it["img"] and k in ("enclosure", "thumbnail", "content"):
+                if (k == "thumbnail" or c.get("type", "").startswith("image") or c.get("medium") == "image"
+                        or re.search(r"(?i)\.(jpe?g|png|webp)(\?|$)", u)):
+                    it["img"] = u
+        if not it["img"]:
+            m = re.search(r"""<img[^>]+src=["']([^"']+)""", it["desc"] + it["full"])
+            it["img"] = html.unescape(m.group(1)) if m else ""
+        yield it
 
-def futbol():
-    key = os.environ.get("FOOTBALL_KEY")
-    if not key: return ""
-    d1, d2 = (NOW - dt.timedelta(days=1)).date(), (NOW + dt.timedelta(days=2)).date()
-    data = json.loads(get("https://api.football-data.org/v4/matches?competitions=PL,PD,SA,BL1,FL1"
-        f"&dateFrom={d1}&dateTo={d2}", {"X-Auth-Token": key}))
-    rows = []
-    for m in data["matches"]:
-        vaqt = dt.datetime.fromisoformat(m["utcDate"].replace("Z", "+00:00")).astimezone(TZ)
-        if not NOW - dt.timedelta(hours=18) <= vaqt <= NOW + dt.timedelta(hours=24): continue
-        uy, mehmon = m["homeTeam"]["shortName"], m["awayTeam"]["shortName"]
-        s = m["score"]["fullTime"]
-        o = f"{uy} {s['home']}:{s['away']} {mehmon}" if m["status"] == "FINISHED" else f"{vaqt:%H:%M} {uy} - {mehmon}"
-        rows.append(html.escape(f"• {o} ({m['competition']['name']})"))
-    return "\n".join(rows) or "Top-5 ligada bu kunlarda o'yin yo'q."
 
-def xavfsiz(fn, zaxira):
+def mix(items, n):
+    """Newest n items, taking turns between sources so one outlet cannot fill the page."""
+    by = {}
+    for x in items:
+        by.setdefault(x["m"], []).append(x)
+    out = []
+    while by and len(out) < n:
+        for k in list(by):
+            out.append(by[k].pop(0))
+            if not by[k]:
+                del by[k]
+    return sorted(out[:n], key=lambda x: -x["ts"])
+
+
+def collect(lang):
+    items, status, seen = [], [], set()
+    for name, url, default in FEEDS[lang]:
+        got = 0
+        try:
+            for it in parse(get(url)):
+                title, link = clean(it["title"]), https(it["link"])
+                summary, full = clean(it["desc"] or it["full"]), clean(it["full"])
+                cats = " ".join(it["cats"])
+                if not title or not link or BAD.search(f"{title} {summary} {full[:1500]} {cats}"):
+                    continue
+                d = when(it["date"]) or NOW
+                key = re.sub(r"\W", "", title.lower())[:60]
+                if NOW - d > timedelta(days=7) or key in seen:
+                    continue
+                seen.add(key)
+                head = f"{title} {cats}"
+                section = ("edu" if default == "edu" else "uz" if UZB.search(head)
+                           else "world" if FOREIGN.search(head) else default)
+                text = f"{head} {summary}"
+                items.append({
+                    "t": title[:250], "s": clean(summary, 280), "l": link, "m": name, "r": https(it["img"]),
+                    "v": d.isoformat(timespec="minutes"), "ts": d.timestamp(), "sec": section,
+                    "g": [g for g, rx in TAGS.items() if rx.search(text)],
+                    "rep": section != "edu" and bool(REPORT.search(head) or len(full or summary) > 900),
+                    "len": len(full or summary)})
+                got += 1
+        except Exception as e:
+            print(f"::warning::{lang} {name}: {type(e).__name__} {getattr(e, 'code', '')}")
+        status.append({"n": name, "k": got})
+    items.sort(key=lambda x: -x["ts"])
+
+    def bucket(sec, n=45):
+        a = [x for x in items if x["sec"] == sec]
+        recent = [x for x in a if NOW.timestamp() - x["ts"] < 3 * 86400]
+        return mix(recent if len(recent) >= 20 else a, n)
+
+    report = sorted((x for x in items if x["rep"]), key=lambda x: (bool(x["r"]), x["ts"]), reverse=True)[:14]
+    longest = sorted((x for x in items if not x["rep"] and x["sec"] != "edu" and x["r"] and x["len"] >= 120),
+                     key=lambda x: -x["len"])
+    report += longest[:max(0, 8 - len(report))]
+    edu = mix([x for x in items if x["sec"] == "edu" or "edu" in x["g"]], 30)
+    data = {"updated": NOW.isoformat(timespec="minutes"), "uz": bucket("uz"), "world": bucket("world"),
+            "edu": edu, "report": report, "sources": status}
+    return data
+
+
+def save(path, data):
+    with open(path, "w", encoding="utf-8") as f:
+        json.dump(data, f, ensure_ascii=False, separators=(",", ":"))
+
+
+def sayt():
+    os.makedirs("site/data", exist_ok=True)
+    for f in ("index.html", "content.js"):
+        shutil.copy(f, "site/" + f)
+    for lang in LANGS:
+        d = collect(lang)
+        save(f"site/data/{lang}.json", d)
+        print(f"{lang}: O'zbekiston {len(d['uz'])}, jahon {len(d['world'])}, ta'lim {len(d['edu'])}, "
+              f"reportaj {len(d['report'])} | " + ", ".join(f"{s['n']}={s['k']}" for s in d["sources"]))
     try:
-        return fn()
+        cbu = json.loads(get("https://cbu.uz/uz/arkhiv-kursov-valyut/json/"))
+        save("site/data/rates.json", [{"c": x["Ccy"], "r": x["Rate"], "d": x["Diff"], "date": x["Date"]}
+                                      for x in cbu if x["Ccy"] in ("USD", "EUR", "RUB")])
     except Exception as e:
-        print("Xato:", fn.__name__, e); return zaxira
+        print("::warning::valyuta kursi:", type(e).__name__)
+    print("Sahifa tayyor.")
 
-E = lambda s: html.escape(str(s))
 
-def malumot():
-    k = NOW.date().toordinal()
-    bosh = (k * 10) % len(FAKTLAR)
-    return {
-        "obhavo": xavfsiz(obhavo, "Bugun olib bo'lmadi."),
-        "namoz": xavfsiz(namoz, "Bugun olib bo'lmadi."),
-        "yangi": {nom: yangiliklar(urls) for nom, urls in FEEDS.items()},
-        "futbol": xavfsiz(futbol, "Bugun olib bo'lmadi."),
-        "duolar": [DUOLAR[(k + i) % len(DUOLAR)] for i in range(5)],
-        "oyatlar": [OYATLAR[(k + i) % len(OYATLAR)] for i in range(3)],
-        "faktlar": [FAKTLAR[(bosh + i) % len(FAKTLAR)] for i in range(10)],
-    }
+MSG = {
+    "uz": {"hi": "Xayrli tong! ☀️", "city": "Toshkent", "prayer": "Namoz vaqtlari", "top": "Bugungi bosh xabarlar",
+           "btn": "📰 Gazetani ochish", "menu": "📰 Gazeta", "short": "Har tong yangi, jonli gazeta ☀️",
+           "about": "Ertalabki Tong — jonli tonggi gazeta: xabarlar, ob-havo, namoz vaqtlari, Qur'on, zikr. "
+                    "Menyudagi «Gazeta» tugmasini bosing.",
+           "names": ["Bomdod", "Quyosh", "Peshin", "Asr", "Shom", "Xufton"],
+           "sky": ["ochiq", "bulutli", "tuman", "yomg'ir", "qor", "momaqaldiroq"]},
+    "ru": {"hi": "Доброе утро! ☀️", "city": "Ташкент", "prayer": "Время намаза", "top": "Главное за утро",
+           "btn": "📰 Открыть газету", "menu": "📰 Газета", "short": "Каждое утро — живая газета ☀️",
+           "about": "Ertalabki Tong — живая утренняя газета: новости, погода, намаз, Коран, зикр. "
+                    "Нажмите кнопку «Газета» в меню.",
+           "names": ["Фаджр", "Восход", "Зухр", "Аср", "Магриб", "Иша"],
+           "sky": ["ясно", "облачно", "туман", "дождь", "снег", "гроза"]},
+    "en": {"hi": "Good morning! ☀️", "city": "Tashkent", "prayer": "Prayer times", "top": "This morning's headlines",
+           "btn": "📰 Open the newspaper", "menu": "📰 Paper", "short": "A living newspaper every morning ☀️",
+           "about": "Ertalabki Tong — a living morning newspaper: news, weather, prayer times, Quran, dhikr. "
+                    "Tap the menu button.",
+           "names": ["Fajr", "Sunrise", "Dhuhr", "Asr", "Maghrib", "Isha"],
+           "sky": ["clear", "cloudy", "fog", "rain", "snow", "thunderstorm"]},
+}
 
-def sahifa(d):
-    """Yangiliklar portali uslubidagi mini app: tepada bo'limlar, katta bosh xabar, ro'yxat."""
-    vaqt = lambda x: x["v"].astimezone(TZ).strftime("%H:%M") if x["v"] else ""
-    meta = lambda x: f"<small>{E(x['s'])} · {vaqt(x)}</small>"
-    rasm = lambda x, c: f"<img class={c} src='{E(x['r'])}' alt='' loading=lazy onerror='this.remove()'>" if x["r"] else ""
-    def ochiladi(x, c):
-        bosh = (rasm(x, "katta") + f"<h3>{E(x['t'])}</h3>{meta(x)}") if c == "lead" else \
-               (f"<div><h3>{E(x['t'])}</h3>{meta(x)}</div>{rasm(x, 'kichik')}")
-        return (f"<details class={c}><summary>{bosh}</summary><p>{E(x['m'])}</p>"
-                f"<a href='{E(x['l'])}'>To'liq o'qish →</a></details>")
-    def lenta(lst):
-        if not lst:
-            return "<div class=card>Bugun yangi xabar olinmadi.</div>"
-        return ochiladi(lst[0], "lead") + "".join(ochiladi(x, "row") for x in lst[1:])
-    karta = lambda ichi: f"<div class=card>{ichi}</div>"
-    matn = lambda s: E(s).replace("\n", "<br>")
-    arab = lambda lst: "".join(karta(f"<p class=ar dir=rtl>{a}</p><p>{E(m)}</p><small>Qur'on {r}</small>") for a, m, r in lst)
-    namozlar = "".join(f"<div><small>{E(q.split(': ')[0])}</small><b>{E(q.split(': ')[1])}</b></div>"
-                       for q in d["namoz"].split("\n") if ": " in q) or "<p>Bugun olib bo'lmadi.</p>"
-    yurt, dunyo = (list(d["yangi"].values()) + [[], []])[:2]
-    hammasi = sorted(yurt + dunyo, key=lambda x: x["v"].timestamp() if x["v"] else 0, reverse=True)
-    bolimlar = [
-        ("So'nggi", f"<div class=card>🌤 {E(d['obhavo'])}</div><div class=namoz>{namozlar}</div>" + lenta(hammasi[:12])),
-        ("O'zbekiston", lenta(yurt)),
-        ("Dunyo", lenta(dunyo)),
-        ("Futbol", karta(matn(d["futbol"] or "Futbol kaliti kiritilmagan."))),
-        ("Duo va oyat", arab(d["duolar"]) + "<h2>Oyatlar</h2>" + arab(d["oyatlar"])),
-        ("Faktlar", "".join(karta(f"<b class=n>{i}</b> {E(f)}") for i, f in enumerate(d["faktlar"], 1))),
-    ]
-    menyu = "".join(f"<button onclick='och({i})'{' class=on' if i == 0 else ''}>{E(n)}</button>"
-                    for i, (n, _) in enumerate(bolimlar))
-    tana = "".join(f"<section{'' if i == 0 else ' hidden'}>{ichi}</section>" for i, (_, ichi) in enumerate(bolimlar))
-    return f"""<!DOCTYPE html><html lang=uz><meta charset=utf-8>
-<meta name=viewport content="width=device-width,initial-scale=1"><meta name=robots content=noindex>
-<title>Ertalabki Tong</title><script src="https://telegram.org/js/telegram-web-app.js"></script><style>
-:root{{--f:#f1f3f6;--k:#fff;--t:#14181f;--m:#737b87;--a:#0b63ce;--c:#e6e9ee}}
-@media(prefers-color-scheme:dark){{:root{{--f:#0f1216;--k:#191e25;--t:#eceef2;--m:#98a0ac;--a:#5ea8ff;--c:#2a313b}}}}
-body{{margin:0;background:var(--f);color:var(--t);font:16px/1.5 -apple-system,Roboto,"Segoe UI",sans-serif}}
-header{{position:sticky;top:0;z-index:1;background:var(--k);border-bottom:1px solid var(--c)}}
-.logo{{display:flex;justify-content:space-between;align-items:center;padding:10px 14px}}
-.logo b{{font-size:21px;font-weight:800}}.logo b span{{color:var(--a)}}small{{color:var(--m);font-size:12px}}
-nav{{display:flex;overflow-x:auto;padding:0 6px;scrollbar-width:none}}
-button{{flex:none;border:0;border-bottom:3px solid transparent;background:none;color:var(--m);font:600 14px sans-serif;padding:8px 10px}}
-button.on{{color:var(--a);border-color:var(--a)}}main{{max-width:640px;margin:0 auto;padding:10px}}
-.card,details{{background:var(--k);border-radius:12px;padding:12px 14px;margin-bottom:8px}}
-summary{{list-style:none;cursor:pointer}}summary::-webkit-details-marker{{display:none}}
-h2{{font-size:17px}}h3{{margin:0 0 4px;font-size:16px;line-height:1.35}}.lead h3{{font-size:21px;font-weight:800}}
-.row summary{{display:flex;gap:10px;justify-content:space-between}}
-.katta{{width:100%;aspect-ratio:16/9;object-fit:cover;border-radius:8px;margin-bottom:8px}}
-.kichik{{width:92px;height:68px;object-fit:cover;border-radius:8px;flex:none}}
-a{{color:var(--a);text-decoration:none;font-weight:600}}.ar{{font-size:25px;line-height:2;text-align:right}}
-.namoz{{display:grid;grid-template-columns:repeat(3,1fr);gap:6px;margin-bottom:8px}}
-.namoz div{{background:var(--k);border-radius:10px;text-align:center;padding:6px}}.namoz b{{display:block}}
-.n{{color:var(--a);margin-right:6px}}</style>
-<header><div class=logo><b>Ertalabki <span>Tong</span></b><small>{NOW:%d.%m.%Y} · yangilandi {NOW:%H:%M}</small></div>
-<nav>{menyu}</nav></header><main>{tana}</main>
-<script>window.Telegram&&Telegram.WebApp.expand();
-function och(n){{document.querySelectorAll("section").forEach((s,i)=>s.hidden=i!=n);
-document.querySelectorAll("button").forEach((b,i)=>b.className=i==n?"on":"");scrollTo(0,0)}}</script></html>"""
+
+def weather_line(m):
+    q = urllib.parse.urlencode({"latitude": 41.3111, "longitude": 69.2797, "forecast_days": 1, "timezone": "Asia/Tashkent",
+                                "daily": "weather_code,temperature_2m_max,temperature_2m_min"})
+    d = json.loads(get(f"https://api.open-meteo.com/v1/forecast?{q}"))["daily"]
+    c = d["weather_code"][0]
+    i = 0 if c <= 1 else 1 if c <= 3 else 2 if c <= 48 else 5 if c >= 95 else 4 if 71 <= c <= 77 or c in (85, 86) else 3
+    return (f"{m['city']}: {round(d['temperature_2m_min'][0])}…{round(d['temperature_2m_max'][0])}°C, {m['sky'][i]}")
+
+
+def prayer_line(m):
+    q = urllib.parse.urlencode({"latitude": 41.3111, "longitude": 69.2797, "method": 99, "methodSettings": "15,null,15",
+                                "school": 1, "tune": "0,-3,0,0,0,3,0,0,0", "timezonestring": "Asia/Tashkent"})
+    t = json.loads(get(f"https://api.aladhan.com/v1/timings/{NOW:%d-%m-%Y}?{q}"))["data"]["timings"]
+    keys = ["Fajr", "Sunrise", "Dhuhr", "Asr", "Maghrib", "Isha"]
+    return " · ".join(f"{n} {t[k][:5]}" for n, k in zip(m["names"], keys))
+
+
+def message(lang):
+    m = MSG[lang]
+    lines = [f"🗞 <b>Ertalabki Tong</b> · {NOW:%d.%m.%Y}", m["hi"]]
+    for make in (lambda: "\n🌤 " + weather_line(m), lambda: f"\n🕌 <b>{m['prayer']}</b>\n{prayer_line(m)}"):
+        try:
+            lines.append(make())
+        except Exception as e:
+            print("::warning::xabar:", type(e).__name__)
+    try:
+        with open(f"site/data/{lang}.json", encoding="utf-8") as f:
+            d = json.load(f)
+        top = d["uz"][:3] + d["world"][:2]
+        if top:
+            lines.append(f"\n📰 <b>{m['top']}</b>\n" + "\n".join(
+                f'• <a href="{html.escape(x["l"])}">{html.escape(x["t"])}</a>' for x in top))
+    except OSError:
+        pass
+    return "\n".join(lines)
+
 
 def tg(method, **data):
-    data = {k: json.dumps(v) if isinstance(v, dict) else v for k, v in data.items()}
     token = os.environ.get("BOT_TOKEN")
     if not token:
         raise SystemExit("BOT_TOKEN maxfiy kaliti kiritilmagan.")
+    data = {k: json.dumps(v) if isinstance(v, dict) else v for k, v in data.items()}
     r = urllib.request.urlopen(f"https://api.telegram.org/bot{token}/{method}",
                                urllib.parse.urlencode(data).encode(), timeout=30)
     return json.load(r)["result"]
 
+
+def quiet(method, **data):
+    try:
+        tg(method, **data)
+    except Exception as e:
+        print(f"::warning::{method}: {getattr(e, 'code', type(e).__name__)}")
+
+
 def yubor():
-    chats = [c for c in re.split(r"[\s,;]+", os.environ.get("CHAT_IDS", "")) if c]
     url = os.environ.get("PAGE_URL", "")
-    if not chats or not url:
-        raise SystemExit("CHAT_IDS yoki sahifa manzili yo'q.")
-    url = f"{url}?d={NOW:%Y%m%d%H%M}"  # eski nusxa ochilib qolmasligi uchun
-    matn = (f"🗞 Ertalabki Tong · {NOW:%d.%m.%Y}\n\n🌤 {xavfsiz(obhavo, '-')}\n\n"
-            f"🕌 Namoz vaqtlari:\n{xavfsiz(namoz, '-')}")
-    xatolar = 0
-    for n, chat in enumerate(chats, 1):
+    if not url:
+        raise SystemExit("Sahifa manzili (PAGE_URL) yo'q.")
+    link = lambda lang: f"{url}?lang={lang}&d={NOW:%Y%m%d%H%M}"
+    # Everybody who opens the bot gets the newspaper button.
+    quiet("setChatMenuButton", menu_button={"type": "web_app", "text": "📰 Gazeta", "web_app": {"url": url}})
+    for lang, code in (("en", ""), ("uz", "uz"), ("ru", "ru")):
+        quiet("setMyDescription", description=MSG[lang]["about"], language_code=code)
+        quiet("setMyShortDescription", short_description=MSG[lang]["short"], language_code=code)
+
+    # CHAT_IDS: "123456789", "123456789:ru", "@mychannel:en" separated by commas or spaces
+    chats = [c for c in re.split(r"[\s,;]+", os.environ.get("CHAT_IDS", "")) if c]
+    if not chats:
+        print("CHAT_IDS bo'sh: faqat menyu tugmasi sozlandi, xabar yuborilmadi.")
+        return
+    texts, errors = {}, 0
+    for n, entry in enumerate(chats, 1):
+        chat, _, lang = entry.partition(":")
+        lang = lang if lang in LANGS else "uz"
+        private = chat.isdigit()  # web_app buttons work only in private chats
+        button = {"text": MSG[lang]["btn"]}
+        button.update({"web_app": {"url": link(lang)}} if private else {"url": link(lang)})
         try:
-            tg("setChatMenuButton", chat_id=chat,
-               menu_button={"type": "web_app", "text": "📰 Gazeta", "web_app": {"url": url}})
-            tg("sendMessage", chat_id=chat, text=matn,
-               reply_markup={"inline_keyboard": [[{"text": "📰 Gazetani ochish", "web_app": {"url": url}}]]})
+            if private:
+                quiet("setChatMenuButton", chat_id=chat, menu_button={
+                    "type": "web_app", "text": MSG[lang]["menu"], "web_app": {"url": link(lang)}})
+            texts[lang] = texts.get(lang) or message(lang)
+            tg("sendMessage", chat_id=chat, text=texts[lang], parse_mode="HTML",
+               link_preview_options={"is_disabled": True}, reply_markup={"inline_keyboard": [[button]]})
             print(f"{n}-odamga yuborildi")
         except Exception as e:
-            xatolar += 1; print(f"{n}-odamga yuborilmadi:", getattr(e, "code", type(e).__name__))
-    if xatolar:
-        raise SystemExit(f"{xatolar} kishiga yuborilmadi.")
+            errors += 1
+            print(f"{n}-odamga yuborilmadi:", getattr(e, "code", type(e).__name__))
+    if errors:
+        raise SystemExit(f"{errors} kishiga yuborilmadi.")
+
 
 def idlar():
-    """Har kimga o'z ID raqamini Telegramda yuboradi. Logga hech narsa yozilmaydi (repo ochiq)."""
+    """Sends each /start user their own ID. Nothing personal is logged (the repo is public)."""
     try:
-        yangi = tg("getUpdates")
+        updates = tg("getUpdates")
     except Exception as e:
         raise SystemExit(f"Telegram javob bermadi: {getattr(e, 'code', type(e).__name__)}. Tokenni tekshiring.")
-    ids = {u["message"]["chat"]["id"] for u in yangi
+    ids = {u["message"]["chat"]["id"] for u in updates
            if u.get("message", {}).get("chat", {}).get("type") == "private"}
     for i in ids:
-        try:
-            tg("sendMessage", chat_id=i, text=f"Sizning ID raqamingiz: {i}")
-        except Exception:
-            print("Bir kishiga yuborilmadi.")
+        quiet("sendMessage", chat_id=i, text=f"ID: {i}\n\nCHAT_IDS: {i}:uz  /  {i}:ru  /  {i}:en")
     print(f"{len(ids)} kishiga ID yuborildi." if ids else "Hech kim topilmadi. /start yozib, qayta urining.")
 
+
 if __name__ == "__main__":
-    buyruq = sys.argv[1] if len(sys.argv) > 1 else "sayt"
-    if buyruq == "id":
-        idlar()
-    elif buyruq == "yubor":
-        yubor()
-    else:
-        os.makedirs("site", exist_ok=True)
-        open("site/index.html", "w", encoding="utf-8").write(sahifa(malumot()))
-        print("Sahifa tayyor.")
+    {"id": idlar, "yubor": yubor}.get(sys.argv[1] if len(sys.argv) > 1 else "sayt", sayt)()
