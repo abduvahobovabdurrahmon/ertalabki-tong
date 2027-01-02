@@ -22,6 +22,7 @@ FEEDS = {
         ("Kun.uz", "https://kun.uz/news/rss", "uz"),
         ("Daryo", "https://daryo.uz/feed/", "uz"),
         ("BBC O'zbek", "https://feeds.bbci.co.uk/uzbek/rss.xml", "world"),
+        ("Championat.asia", "https://championat.asia/oz/news/rss", "sport"),
     ],
     "ru": [
         ("Газета.uz", "https://www.gazeta.uz/ru/rss/", "uz"),
@@ -30,6 +31,7 @@ FEEDS = {
         ("UPL", "https://upl.uz/rss.xml", "uz"),
         ("BBC", "https://feeds.bbci.co.uk/russian/rss.xml", "world"),
         ("DW", "https://rss.dw.com/rdf/rss-ru-all", "world"),
+        ("Чемпионат", "https://www.championat.com/rss/news/", "sport"),
     ],
     "en": [
         ("Gazeta.uz", "https://www.gazeta.uz/en/rss/", "uz"),
@@ -39,6 +41,10 @@ FEEDS = {
         ("DW", "https://rss.dw.com/rdf/rss-en-all", "world"),
         ("BBC Education", "https://feeds.bbci.co.uk/news/education/rss.xml", "edu"),
         ("The PIE News", "https://thepienews.com/feed/", "edu"),
+        ("BBC Sport", "https://feeds.bbci.co.uk/sport/football/premier-league/rss.xml", "sport:fb"),
+        ("BBC F1", "https://feeds.bbci.co.uk/sport/formula1/rss.xml", "sport:f1"),
+        ("BBC Hockey", "https://feeds.bbci.co.uk/sport/ice-hockey/rss.xml", "sport:hk"),
+        ("BBC Sport+", "https://feeds.bbci.co.uk/sport/rss.xml", "sport"),
     ],
 }
 
@@ -63,6 +69,14 @@ BAD = re.compile(r"(?i)\b(porn|erotic|erotik|sex|seks(?!iya|tet|tant)|nude|nudit
                  r"raping|rapist|intim(?!id)|fahsh|behayo|yalang.och|zo.rla[sn]|порн|эрот|секс(?!тет|тант)|обнаж|"
                  r"голы[хмй]\b|проститу|изнасил|насилова|интим(?!ид)|фахш|бесстыд)")
 REPORT = re.compile(r"(?i)reportaj|репортаж|tahlil|анализ|analysis|explain|feature|intervyu|интервью|interview")
+
+
+KINDS = {k: re.compile("(?i)" + v) for k, v in {
+    "f1": r"formula.?1|формул|\bf1\b|ф-1|гран.при|grand prix|ferstappen|verstappen|ферстаппен|hamilton|хэмилтон|ferrari|феррари|mclaren|макларен",
+    "hk": r"hockey|xokkey|хокке|\bnhl\b|нхл|\bкхл\b|овечкин|ovechkin",
+    "fb": r"futbol|football|soccer|футбол|premier league|premyer|апл\b|la liga|serie a|bundesliga|chempionlar|лига чемпионов|"
+          r"arsenal|арсенал|liverpool|ливерпул|chelsea|челси|manchester|манчестер|barcelona|барселона|\breal\b|реал|husanov|хусанов",
+}.items()}
 
 
 def get(url, timeout=25):
@@ -163,14 +177,15 @@ def collect(lang):
                     continue
                 seen.add(key)
                 head = f"{title} {cats}"
-                section = ("edu" if default == "edu" else "uz" if UZB.search(head)
+                section = ("sport" if default.startswith("sport") else "edu" if default == "edu" else "uz" if UZB.search(head)
                            else "world" if FOREIGN.search(head) else default)
                 text = f"{head} {summary}"
                 items.append({
                     "t": title[:250], "s": clean(summary, 280), "l": link, "m": name, "r": https(it["img"]),
                     "v": d.isoformat(timespec="minutes"), "ts": d.timestamp(), "sec": section,
                     "g": [g for g, rx in TAGS.items() if rx.search(text)],
-                    "rep": section != "edu" and bool(REPORT.search(head) or len(full or summary) > 900),
+                    "k": default.partition(":")[2] or next((k for k, rx in KINDS.items() if rx.search(head)), "ot"),
+                    "rep": section not in ("edu", "sport") and bool(REPORT.search(head) or len(full or summary) > 900),
                     "len": len(full or summary)})
                 got += 1
         except Exception as e:
@@ -184,12 +199,14 @@ def collect(lang):
         return mix(recent if len(recent) >= 20 else a, n)
 
     report = sorted((x for x in items if x["rep"]), key=lambda x: (bool(x["r"]), x["ts"]), reverse=True)[:14]
-    longest = sorted((x for x in items if not x["rep"] and x["sec"] != "edu" and x["r"] and x["len"] >= 120),
+    longest = sorted((x for x in items if not x["rep"] and x["sec"] not in ("edu", "sport") and x["r"] and x["len"] >= 120),
                      key=lambda x: -x["len"])
     report += longest[:max(0, 8 - len(report))]
     edu = mix([x for x in items if x["sec"] == "edu" or "edu" in x["g"]], 30)
+    sport = [x for x in items if x["sec"] == "sport" or "sport" in x["g"]]
+    sport = [x for k in ("fb", "f1", "hk", "ot") for x in mix([s for s in sport if s["k"] == k], 20)]
     data = {"updated": NOW.isoformat(timespec="minutes"), "uz": bucket("uz"), "world": bucket("world"),
-            "edu": edu, "report": report, "sources": status}
+            "edu": edu, "report": report, "sport": sport, "sources": status}
     return data
 
 
@@ -198,9 +215,75 @@ def save(path, data):
         json.dump(data, f, ensure_ascii=False, separators=(",", ":"))
 
 
+ESPN = "https://site.api.espn.com/apis"
+LEAGUES = ("eng.1", "esp.1", "ita.1", "ger.1", "fra.1")
+
+
+def attempt(name, make, fallback):
+    try:
+        return make()
+    except Exception as e:
+        print(f"::warning::sport {name}: {type(e).__name__} {getattr(e, 'code', '')}")
+        return fallback
+
+
+def standings(path):
+    j = json.loads(get(f"{ESPN}/v2/sports/{path}/standings"))
+    groups = []
+    for g in j.get("children") or [j]:
+        rows = []
+        for e in g["standings"]["entries"]:
+            s = {x.get("name"): x.get("displayValue", "") for x in e["stats"]}
+            rows.append({"n": e["team"].get("shortDisplayName") or e["team"]["displayName"], "p": s.get("gamesPlayed"),
+                         "w": s.get("wins"), "d": s.get("ties"), "l": s.get("losses"), "ot": s.get("otLosses"),
+                         "gd": s.get("pointDifferential"), "pts": s.get("points")})
+        rows.sort(key=lambda r: (float(r["pts"] or 0), float(str(r["gd"] or 0).replace("+", ""))), reverse=True)
+        groups.append({"g": g.get("name", ""), "rows": rows})
+    return groups
+
+
+def scores(path):
+    span = f"{NOW - timedelta(days=3):%Y%m%d}-{NOW + timedelta(days=4):%Y%m%d}"
+    out = []
+    for e in json.loads(get(f"{ESPN}/site/v2/sports/{path}/scoreboard?dates={span}")).get("events", []):
+        side = {c["homeAway"]: c for c in e["competitions"][0]["competitors"]}
+        out.append({"d": e["date"], "s": e["status"]["type"]["state"], "c": e["status"].get("displayClock", ""),
+                    "h": side["home"]["team"]["shortDisplayName"], "a": side["away"]["team"]["shortDisplayName"],
+                    "hs": side["home"].get("score"), "as": side["away"].get("score")})
+    return out
+
+
+def formula1():
+    api = lambda p: json.loads(get(f"https://api.jolpi.ca/ergast/f1/{p}.json"))["MRData"]
+    races = api("current")["RaceTable"]["Races"]
+    season, lists = "current", api("current/driverstandings")["StandingsTable"]["StandingsLists"]
+    if not lists:  # the new season has not started: show last year's final tables
+        season = str(NOW.year - 1)
+        lists = api(f"{season}/driverstandings")["StandingsTable"]["StandingsLists"]
+    teams = api(f"{season}/constructorstandings")["StandingsTable"]["StandingsLists"]
+    last = api(f"{season}/last/results")["RaceTable"]["Races"]
+    name = lambda d: f"{d['givenName']} {d['familyName']}"
+    return {"season": lists[0]["season"],
+            "races": [{"name": r["raceName"], "date": r["date"]} for r in races],
+            "drivers": [[x.get("position", "-"), name(x["Driver"]), x["Constructors"][-1]["name"], x["points"]]
+                        for x in lists[0]["DriverStandings"]],
+            "teams": [[x.get("position", "-"), x["Constructor"]["name"], x["points"]]
+                      for x in teams[0]["ConstructorStandings"]],
+            "last": {"name": last[0]["raceName"], "rows": [[x["position"], name(x["Driver"]), x["Constructor"]["name"],
+                     x["points"]] for x in last[0]["Results"][:10]]} if last else None}
+
+
+def sport_data():
+    tables = {c: attempt(c, lambda c=c: standings(f"soccer/{c}")[0]["rows"], []) for c in LEAGUES}
+    games = {c: attempt(c, lambda c=c: scores(f"soccer/{c}"), []) for c in LEAGUES}
+    games["nhl"] = attempt("nhl", lambda: scores("hockey/nhl"), [])
+    return {"tables": tables, "scores": games, "nhl": attempt("nhl table", lambda: standings("hockey/nhl"), []),
+            "f1": attempt("f1", formula1, None)}
+
+
 def sayt():
     os.makedirs("site/data", exist_ok=True)
-    for f in ("index.html", "content.js"):
+    for f in ("index.html", "content.js", "extra.js"):
         shutil.copy(f, "site/" + f)
     for lang in LANGS:
         d = collect(lang)
@@ -213,6 +296,7 @@ def sayt():
                                       for x in cbu if x["Ccy"] in ("USD", "EUR", "RUB")])
     except Exception as e:
         print("::warning::valyuta kursi:", type(e).__name__)
+    save("site/data/sport.json", sport_data())
     print("Sahifa tayyor.")
 
 

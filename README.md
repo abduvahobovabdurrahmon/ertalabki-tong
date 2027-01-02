@@ -10,7 +10,9 @@ It runs as a website and as a Telegram mini app, for free, on GitHub Pages and G
 - Animated weather for any city, prayer times with countdown
 - Quran surahs with pronunciation and recitation, duas, a hadith of the day
 - Dhikr (tasbih) counter
-- Football scores, illustrated "wonders", a family film every day
+- Sport: football tables and matches, Formula 1, NHL hockey
+- A daily 5-question quiz; chess and checkers against a bot; Spy and Mafia with an invite link
+- illustrated "wonders", a family film every day
 
 ## Start your own edition (about 10 minutes)
 1. In Telegram open [@BotFather](https://t.me/BotFather), send `/newbot`, copy the token.
@@ -34,12 +36,13 @@ GitHub may start scheduled runs late, and it pauses schedules after 60 days with
 | News sources, content filter, morning message | `bot.py` |
 | Translations, hadiths, duas, surahs, facts, films, links | `content.js` |
 | Design and sections | `index.html` |
+| Sport, quiz questions, games | `extra.js` |
 | Delivery time (UTC) | `.github/workflows/daily.yml` |
 
 ## Sources and fair use
 Headlines and short summaries link to their publishers; full articles are read on the publisher's site.
 Check each publisher's reuse terms before running a public edition.
-Data: Open-Meteo, Aladhan, AlQuran Cloud / Islamic Network, ESPN (unofficial public feed), Wikipedia, CBU.
+Data: Open-Meteo, Aladhan, AlQuran Cloud / Islamic Network, ESPN (unofficial public feed), Jolpica F1, Wikipedia, CBU.
 
 Pronunciation guides and translations in `content.js` need review by knowledgeable readers. Corrections are welcome.
 
